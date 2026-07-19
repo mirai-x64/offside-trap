@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>OFFSIDE TRAP</title>
+<style>
+  html,body{margin:0;height:100%;background:#0a1408;overflow:hidden;
+    font-family:"Helvetica Neue",Arial,sans-serif;-webkit-user-select:none;user-select:none}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;image-rendering:auto;touch-action:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="480" height="720"></canvas></div>
+<script>
+"use strict";
+
+const W = 480, H = 720;
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+
+// ---- チューニング値 ------------------------------------------------------
+const SWEEP      = 180;   // 掃き上げ幅 (画面高の25%)
+const COOLDOWN   = 1.5;   // 秒
+const LINE_SPEED = 230;   // px/s
+const LINE_TOP   = 170;   // ラインが上がれる限界
+const LINE_BOT   = 645;   // ラインが下がれる限界
+const GOAL_Y     = 686;   // ここを越えたら失点
+const ENEMY_SPD  = 92;    // px/s
+const WAVE_GAP   = 3.1;   // 秒
+const MAX_CONCEDE= 3;
+
+// ---- 状態 ---------------------------------------------------------------
+let S;
+function reset() {
+  S = {
+    t: 0,
+    lineY: 560,
+    cool: 0,            // 残クールダウン秒
+    enemies: [],
+    score: 0,
+    conceded: 0,
+    wave: 0,
+    nextWave: 0.8,
+    over: false,
+    flag: 0,            // 旗演出タイマー
+    band: null,         // 掃き上げ痕 {y0,y1,t}
+    shake: 0,
+    netFlash: 0,
+    usedSweep: false,   // 一度でもスペースを押したか(キーガイドの表示制御)
+    movedLine: false,
+  };
+}
+reset();
+
+const keys = Object.create(null);
+
+// ---- 波の生成 -----------------------------------------------------------
+// 波ごとに変えるのは「縦の散らばり幅」のみ。速度は一定。
+function spawnWave() {
+  S.wave++;
+  const n = S.wave <= 2 ? 3 : Math.min(3 + Math.floor(S.wave / 4), 5);
+  // 第1波はほぼ一列 → 一度の掃き上げで必ず取れる(仕組みが確実に伝わる)
+  const spread = Math.min(10 + (S.wave - 1) * 24, 420);
+
+  // 横位置: 重ならないよう区間ごとに散らす
+  const slots = [];
+  for (let i = 0; i < n; i++) slots.push(i);
+  for (let i = slots.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    [slots[i], slots[j]] = [slots[j], slots[i]];
+  }
+  // 縦位置は等間隔 + 小さなジッタ。ランダム散布だと実際の縦幅が spread の
+  // 2/3 程度にしか広がらず、「一度の掃き上げでは取り切れない」が確率的にしか
+  // 成立しなくなるため、両端を必ず spread だけ離す。
+  const head = -30, jit = Math.min(14, spread / 6);
+  for (let i = 0; i < n; i++) {
+    const seg = (W - 120) / n;
+    const base = n === 1 ? 0 : (i / (n - 1)) * spread;
+    const j = i === 0 || i === n - 1 ? 0 : (Math.random() - 0.5) * 2 * jit;
+    S.enemies.push({
+      x: 60 + slots[i] * seg + seg * (0.2 + Math.random() * 0.6),
+      y: head - base + j,
+      dying: 0,
+      ph: Math.random() * 6.28,   // 走りアニメの位相
+    });
+  }
+}
+
+// ---- 掃き上げ -----------------------------------------------------------
+function sweep() {
+  if (S.over || S.cool > 0) return;
+  const y1 = S.lineY;
+  const y0 = Math.max(LINE_TOP, S.lineY - SWEEP);
+
+  let got = 0;
+  for (const e of S.enemies) {
+    if (e.dying) continue;
+    if (e.y >= y0 && e.y <= y1) { e.dying = 0.0001; got++; }
+  }
+  S.score += got;
+  S.lineY = y0;                 // ラインは上がった位置に取り残される
+  S.cool = COOLDOWN;
+  S.band = { y0, y1, t: 0 };
+  if (got > 0) S.flag = 0.75;   // 取れたときだけ旗が上がる
+  S.usedSweep = true;
+  return got;
+}
+
+// ---- 更新 ---------------------------------------------------------------
+function update(dt) {
+  S.t += dt;
+  if (S.shake > 0)     S.shake     = Math.max(0, S.shake - dt);
+  if (S.netFlash > 0)  S.netFlash  = Math.max(0, S.netFlash - dt);
+  if (S.flag > 0)      S.flag      = Math.max(0, S.flag - dt);
+  if (S.band)        { S.band.t += dt; if (S.band.t > 0.45) S.band = null; }
+
+  if (S.over) return;
+
+  if (S.cool > 0) S.cool = Math.max(0, S.cool - dt);
+
+  // ライン移動
+  let dir = 0;
+  if (keys.ArrowUp)   dir -= 1;
+  if (keys.ArrowDown) dir += 1;
+  if (dir) {
+    S.lineY = Math.max(LINE_TOP, Math.min(LINE_BOT, S.lineY + dir * LINE_SPEED * dt));
+    S.movedLine = true;
+  }
+
+  // 波
+  S.nextWave -= dt;
+  if (S.nextWave <= 0) { spawnWave(); S.nextWave = WAVE_GAP; }
+
+  // 敵
+  for (const e of S.enemies) {
+    if (e.dying) { e.dying += dt; continue; }
+    e.y += ENEMY_SPD * dt;
+    e.ph += dt * 9;
+    if (e.y > GOAL_Y) {
+      e.dying = -0.0001;         // 負値 = 失点した敵
+      S.conceded++;
+      S.shake = 0.35;
+      S.netFlash = 0.5;
+      if (S.conceded >= MAX_CONCEDE) S.over = true;
+    }
+  }
+  S.enemies = S.enemies.filter(e => Math.abs(e.dying) < 0.45 || e.dying === 0);
+}
+
+// ---- 描画 ---------------------------------------------------------------
+function drawPitch() {
+  ctx.fillStyle = "#2c6b2f";
+  ctx.fillRect(0, 0, W, H);
+  // 芝の縞
+  for (let i = 0; i < 12; i++) {
+    if (i % 2 === 0) continue;
+    ctx.fillStyle = "rgba(255,255,255,0.045)";
+    ctx.fillRect(0, i * (H / 12), W, H / 12);
+  }
+  // ペナルティエリア
+  ctx.strokeStyle = "rgba(255,255,255,0.42)";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(75, GOAL_Y - 150, W - 150, 150);
+  ctx.strokeRect(160, GOAL_Y - 60, W - 320, 60);
+  ctx.beginPath(); ctx.arc(W / 2, GOAL_Y - 108, 3, 0, 6.29); ctx.fillStyle = "rgba(255,255,255,.5)"; ctx.fill();
+  // サイドライン
+  ctx.strokeRect(20, -40, W - 40, H + 10);
+}
+
+function drawGoal() {
+  const gx0 = 145, gx1 = W - 145, gy = GOAL_Y, dep = 34;
+  // ネット
+  ctx.save();
+  if (S.netFlash > 0) {
+    ctx.strokeStyle = `rgba(255,255,255,${0.25 + S.netFlash})`;
+  } else {
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+  }
+  ctx.lineWidth = 1;
+  const wob = S.netFlash > 0 ? Math.sin(S.t * 40) * S.netFlash * 5 : 0;
+  for (let x = gx0; x <= gx1; x += 12) {
+    ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x + wob * 0.4, gy + dep); ctx.stroke();
+  }
+  for (let y = gy; y <= gy + dep; y += 11) {
+    ctx.beginPath(); ctx.moveTo(gx0, y); ctx.lineTo(gx1, y + wob * 0.2); ctx.stroke();
+  }
+  ctx.restore();
+  // ゴールポスト
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(gx0, gy + dep); ctx.lineTo(gx0, gy); ctx.lineTo(gx1, gy); ctx.lineTo(gx1, gy + dep);
+  ctx.stroke();
+}
+
+function drawEnemy(e) {
+  const bob = Math.sin(e.ph) * 2;
+  let a = 1, sc = 1, white = 0;
+  if (e.dying > 0) {                       // オフサイドで消える
+    const k = Math.min(1, e.dying / 0.4);
+    a = 1 - k; sc = 1 + k * 0.9; white = 1;
+  } else if (e.dying < 0) {                // 失点して消える
+    const k = Math.min(1, -e.dying / 0.4);
+    a = 1 - k;
+  }
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(e.x, e.y + bob * (white ? 0 : 1) - (white ? (1 - a) * 24 : 0));
+  ctx.scale(sc, sc);
+
+  const shirt = white ? "#ffffff" : "#c8362f";
+  const short = white ? "#ffffff" : "#1a1a22";
+  // 影
+  if (!white) { ctx.fillStyle = "rgba(0,0,0,0.25)"; ctx.beginPath(); ctx.ellipse(0, 13, 9, 3.5, 0, 0, 6.29); ctx.fill(); }
+  // 脚
+  ctx.strokeStyle = short; ctx.lineWidth = 3.5; ctx.lineCap = "round";
+  const sw = Math.sin(e.ph) * 5;
+  ctx.beginPath(); ctx.moveTo(-2, 4); ctx.lineTo(-3 + sw, 13); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(2, 4);  ctx.lineTo(3 - sw, 13);  ctx.stroke();
+  // 胴
+  ctx.fillStyle = shirt;
+  ctx.beginPath(); ctx.roundRect(-7, -6, 14, 12, 3); ctx.fill();
+  // 腕
+  ctx.strokeStyle = shirt; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-6, -4); ctx.lineTo(-10, 2 - sw * 0.5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6, -4);  ctx.lineTo(10, 2 + sw * 0.5);  ctx.stroke();
+  // 頭
+  ctx.fillStyle = white ? "#ffffff" : "#e8b48c";
+  ctx.beginPath(); ctx.arc(0, -11, 5, 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+
+function drawLine() {
+  const y = S.lineY;
+  const ready = S.cool <= 0;
+  const bandTop = Math.max(LINE_TOP, y - SWEEP);
+
+  // 掃き上げ予告帯 — ここに入っている敵が消える
+  const g = ctx.createLinearGradient(0, bandTop, 0, y);
+  if (ready) {
+    g.addColorStop(0, "rgba(255,255,255,0.02)");
+    g.addColorStop(1, "rgba(255,255,255,0.16)");
+  } else {
+    g.addColorStop(0, "rgba(20,30,20,0.02)");
+    g.addColorStop(1, "rgba(10,20,10,0.20)");
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(20, bandTop, W - 40, y - bandTop);
+
+  // 帯の上端(ラインが着地する位置)を破線で
+  ctx.save();
+  ctx.setLineDash([9, 8]);
+  ctx.strokeStyle = ready ? "rgba(255,255,255,0.55)" : "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(20, bandTop); ctx.lineTo(W - 20, bandTop); ctx.stroke();
+  ctx.restore();
+
+  // 掃き上げ痕(フラッシュ) — 「どの範囲が消えたか」が一目で分かる必要がある
+  if (S.band) {
+    const k = 1 - S.band.t / 0.45;
+    ctx.fillStyle = `rgba(255,255,255,${0.62 * k})`;
+    ctx.fillRect(20, S.band.y0, W - 40, S.band.y1 - S.band.y0);
+    ctx.strokeStyle = `rgba(255,255,255,${k})`;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(20, S.band.y0, W - 40, S.band.y1 - S.band.y0);
+  }
+
+  // 防衛ライン本体
+  ctx.shadowColor = "rgba(255,255,255,0.8)";
+  ctx.shadowBlur = ready ? 12 : 0;
+  ctx.fillStyle = ready ? "#ffffff" : "#9aa79a";
+  ctx.fillRect(20, y - 2.5, W - 40, 5);
+  ctx.shadowBlur = 0;
+
+  // 左端のクールダウンゲージ
+  const gw = 46, gh = 7, gx = 24, gy = y - gh / 2;
+  const p = ready ? 1 : 1 - S.cool / COOLDOWN;
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(gx, gy, gw, gh);
+  ctx.fillStyle = ready ? "#eaff7a" : "#7d8f6a";
+  ctx.fillRect(gx, gy, gw * p, gh);
+  ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 1;
+  ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
+}
+
+function drawFlag() {
+  if (S.flag <= 0) return;
+  const k = 1 - S.flag / 0.75;
+  const rise = Math.min(1, k * 4);
+  const bx = 40, by = S.lineY;
+  ctx.save();
+  ctx.translate(bx, by);
+  ctx.rotate(-0.35 - rise * 0.5);
+  // ポール
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -62 * rise); ctx.stroke();
+  // 旗(黄と赤の市松)
+  const fw = 30 * rise, fh = 22 * rise;
+  const fx = 0, fy = -62 * rise;
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) {
+    ctx.fillStyle = (i + j) % 2 ? "#ff3b30" : "#ffd400";
+    ctx.fillRect(fx + i * fw / 4, fy + j * fh / 3, fw / 4 + 0.5, fh / 3 + 0.5);
+  }
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillRect(0, 0, W, 46);
+
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 30px Helvetica, Arial";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText(String(S.score), 22, 24);
+  ctx.font = "11px Helvetica, Arial";
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  ctx.fillText("OFFSIDE", 22 + ctx.measureText(String(S.score)).width + 26, 24);
+
+  // 失点(ボール3つ)
+  for (let i = 0; i < MAX_CONCEDE; i++) {
+    const x = W - 26 - i * 26;
+    ctx.beginPath(); ctx.arc(x, 24, 8, 0, 6.29);
+    if (i < S.conceded) { ctx.fillStyle = "#ff3b30"; ctx.fill(); }
+    else { ctx.strokeStyle = "rgba(255,255,255,0.55)"; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+}
+
+// 操作キーの図示(説明文ではなく、キーの形そのもの)
+function drawKeyHints() {
+  const showMove  = !S.movedLine;
+  const showSpace = !S.usedSweep;
+  if (!showMove && !showSpace) return;
+  const pulse = 0.45 + 0.35 * Math.sin(S.t * 4);
+  ctx.save();
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+  function key(x, y, w, h, label, on) {
+    ctx.globalAlpha = on ? pulse : 0.12;
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.beginPath(); ctx.roundRect(x - w / 2, y - h / 2, w, h, 5); ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.roundRect(x - w / 2, y - h / 2, w, h, 5); ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 14px Helvetica, Arial";
+    ctx.fillText(label, x, y + 1);
+    ctx.globalAlpha = 1;
+  }
+  // キーはラインに寄り添わせる。どのキーが何を動かすかが位置で分かる。
+  const ly = Math.max(70, Math.min(H - 60, S.lineY));
+  key(96,      ly - 17, 26, 22, "↑", showMove);
+  key(96,      ly + 17, 26, 22, "↓", showMove);
+  key(W - 116, ly,     124, 22, "SPACE", showSpace);
+  ctx.restore();
+}
+
+function drawOver() {
+  ctx.fillStyle = "rgba(4,10,4,0.78)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 84px Helvetica, Arial";
+  ctx.fillText(String(S.score), W / 2, H / 2 - 42);
+  ctx.font = "13px Helvetica, Arial";
+  ctx.fillStyle = "rgba(255,255,255,0.65)";
+  ctx.fillText("O F F S I D E", W / 2, H / 2 + 14);
+
+  ctx.save();
+  ctx.globalAlpha = 0.5 + 0.35 * Math.sin(S.t * 4);
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(W / 2 - 17, H / 2 + 52, 34, 28, 6); ctx.stroke();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 16px Helvetica, Arial";
+  ctx.fillText("R", W / 2, H / 2 + 67);
+  ctx.restore();
+}
+
+function render() {
+  ctx.save();
+  if (S.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * S.shake * 18, (Math.random() - 0.5) * S.shake * 18);
+  }
+  drawPitch();
+  drawGoal();
+  drawLine();
+  for (const e of S.enemies) drawEnemy(e);
+  drawFlag();
+  ctx.restore();
+  drawHUD();
+  drawKeyHints();
+  if (S.over) drawOver();
+}
+
+// ---- ループ -------------------------------------------------------------
+let last = 0;
+let auto = true;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!last) last = ts;
+  let dt = (ts - last) / 1000;
+  last = ts;
+  if (auto) {
+    dt = Math.min(dt, 0.05);
+    update(dt);
+  }
+  render();
+}
+requestAnimationFrame(frame);
+
+// ---- 入力 ---------------------------------------------------------------
+addEventListener("keydown", (ev) => {
+  if (["ArrowUp", "ArrowDown", "Space", " "].includes(ev.code) ||
+      ["ArrowUp", "ArrowDown", " "].includes(ev.key)) ev.preventDefault();
+  const k = ev.key === " " ? "Space" : ev.key;
+  keys[k] = true;
+  if (k === "Space" && !ev.repeat) { if (!S.over) sweep(); }
+  if (k === "r" || k === "R") { const keep = auto; reset(); auto = keep; }
+});
+addEventListener("keyup", (ev) => { keys[ev.key === " " ? "Space" : ev.key] = false; });
+
+// タッチ/クリック: 上半分ドラッグでライン移動、タップで掃き上げ
+let touchStart = null;
+cv.addEventListener("pointerdown", (ev) => {
+  ev.preventDefault();
+  if (S.over) { reset(); return; }
+  touchStart = { y: ev.clientY, t: performance.now(), moved: false };
+  cv.setPointerCapture(ev.pointerId);
+});
+cv.addEventListener("pointermove", (ev) => {
+  if (!touchStart) return;
+  const r = cv.getBoundingClientRect();
+  const dy = (ev.clientY - touchStart.y) * (H / r.height);
+  if (Math.abs(dy) > 4) {
+    S.lineY = Math.max(LINE_TOP, Math.min(LINE_BOT, S.lineY + dy));
+    S.movedLine = true;
+    touchStart.y = ev.clientY;
+    touchStart.moved = true;
+  }
+});
+cv.addEventListener("pointerup", (ev) => {
+  if (touchStart && !touchStart.moved && performance.now() - touchStart.t < 300) sweep();
+  touchStart = null;
+});
+
+// ---- 画面サイズ ---------------------------------------------------------
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width  = (W * s) + "px";
+  cv.style.height = (H * s) + "px";
+}
+addEventListener("resize", fit); fit();
+
+// ---- 検証用フック -------------------------------------------------------
+window.__fw = {
+  get S() { return S; },
+  reset,
+  sweep,
+  setAuto(v) { auto = v; },
+  step(ms, n) {                       // 決定的に時間を進める
+    n = n || Math.max(1, Math.round(ms / 16));
+    for (let i = 0; i < n; i++) update(ms / 1000 / n);
+  },
+  hold(k, v) { keys[k] = v; },
+  consts: { SWEEP, COOLDOWN, LINE_TOP, LINE_BOT, GOAL_Y, ENEMY_SPD, W, H },
+};
+</script>
+</body>
+</html>
